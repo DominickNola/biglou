@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { askBigLouGemini, DEFAULT_GEMINI_MODEL, sanitizeGeminiModel } from './ai/geminiConvo';
 import { BigLouAudioEngine } from './audio/audioEngine';
 import { LouVoiceController } from './audio/louVoice';
+import { isRawMicSupported, RawStudioMic, RecordedAudioClip } from './audio/rawMicRecorder';
 import { isSpeechSupported, SpeechController } from './audio/speechInput';
 import { WebMidiBus } from './audio/webMidiOut';
 import { buildArrangementSnapshot } from './engine/arrangementSnapshot';
@@ -60,12 +61,14 @@ export const App: React.FC = () => {
   const midiBusRef = useRef<WebMidiBus | null>(null);
   const audioRef = useRef<BigLouAudioEngine | null>(null);
   const speechRef = useRef<SpeechController | null>(null);
+  const rawMicRef = useRef<RawStudioMic | null>(null);
   const louVoiceRef = useRef<LouVoiceController | null>(null);
 
   if (!scheduleRef.current) scheduleRef.current = new DoubleBufferSchedule();
   if (!midiBusRef.current) midiBusRef.current = new WebMidiBus();
   if (!audioRef.current) audioRef.current = new BigLouAudioEngine(scheduleRef.current, midiBusRef.current);
   if (!speechRef.current) speechRef.current = new SpeechController();
+  if (!rawMicRef.current) rawMicRef.current = new RawStudioMic();
   if (!louVoiceRef.current) louVoiceRef.current = new LouVoiceController();
 
   const [state, setState] = useState<ArrangementState>(() =>
@@ -474,6 +477,103 @@ export const App: React.FC = () => {
     [engineMode, apiKey, geminiModel, persona, convo, commitStateWithHistory, applySideEffects]
   );
 
+  const executeAudioClip = useCallback(
+    async (clip: RecordedAudioClip) => {
+      setLouError(null);
+      setIsThinking(true);
+      const pendingId = `u_${Date.now().toString(36)}`;
+      setConvo((prev) => [
+        ...prev.slice(-24),
+        {
+          id: pendingId,
+          role: 'user',
+          timestamp: timeNow(),
+          text: `🎙️ Studio voice clip (${(clip.durationMs / 1000).toFixed(1)}s)…`,
+          engine: 'gemini',
+        },
+      ]);
+
+      try {
+        const curState = stateRef.current;
+        const snapshot = buildArrangementSnapshot(
+          curState,
+          playheadRef.current,
+          isPlayingRef.current
+        );
+        const resp = await askBigLouGemini({
+          apiKey,
+          model: geminiModel,
+          persona,
+          audioInput: { base64: clip.base64, mimeType: clip.mimeType },
+          snapshot,
+          history: convo,
+        });
+
+        const heardText = resp.heard || `🎙️ Voice clip (${(clip.durationMs / 1000).toFixed(1)}s)`;
+        if (resp.heard) setTranscript(resp.heard);
+
+        let finalState = stateRef.current;
+        if (resp.commands.length > 0) {
+          const latestBar = Math.floor(playheadRef.current / STEPS_PER_BAR) + 1;
+          const result = executeCommandBatch(
+            finalState,
+            resp.commands,
+            scheduleRef.current!,
+            isPlayingRef.current ? latestBar : undefined
+          );
+          if (result.effects.undo || result.effects.redo) {
+            applySideEffects(result.effects, finalState);
+          } else {
+            if (result.nextState !== finalState) {
+              commitStateWithHistory(result.nextState);
+              finalState = result.nextState;
+            }
+            if (result.logs.length > 0) {
+              setLogs((prev) => [...result.logs.slice().reverse(), ...prev].slice(0, 60));
+            }
+            applySideEffects(result.effects, finalState);
+          }
+        }
+
+        const louMsg: ConvoMessage = {
+          id: `l_${Date.now().toString(36)}`,
+          role: 'lou',
+          timestamp: timeNow(),
+          text: resp.reply,
+          chips: resp.commands.map((c) => c.chip),
+          engine: 'gemini',
+          latencyMs: resp.latencyMs,
+        };
+        setConvo((prev) => [
+          ...prev.map((m) => (m.id === pendingId ? { ...m, text: heardText } : m)),
+          louMsg,
+        ]);
+
+        louVoiceRef.current!.speak(
+          resp.reply,
+          finalState.louVoxVolume,
+          finalState.louVoxMuted
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gemini audio request failed.';
+        setLouError(msg);
+        setConvo((prev) => [
+          ...prev.slice(-24),
+          {
+            id: `err_${Date.now().toString(36)}`,
+            role: 'lou',
+            timestamp: timeNow(),
+            text: `Couldn't reach Gemini: ${msg}`,
+            engine: 'gemini',
+          },
+        ]);
+      } finally {
+        setIsThinking(false);
+      }
+    },
+    [apiKey, geminiModel, persona, convo, commitStateWithHistory, applySideEffects]
+  );
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -492,10 +592,30 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [handlePlayToggle, handleUndo, handleRedo]);
 
+  const useRawStudioMic =
+    engineMode === 'gemini' && apiKey.trim().length > 0 && isRawMicSupported();
+
   const handleMicClick = () => {
     void audioRef.current!.ensureContext();
     louVoiceRef.current!.stop();
     setSpeechNote(null);
+
+    if (useRawStudioMic) {
+      const mic = rawMicRef.current!;
+      if (mic.isRecording()) {
+        setIsListening(false);
+        void mic.stop().then((clip) => {
+          if (clip) void executeAudioClip(clip);
+        });
+      } else {
+        void mic.start((recording, err) => {
+          setIsListening(recording);
+          if (err) setSpeechNote(err);
+        });
+      }
+      return;
+    }
+
     speechRef.current!.start(
       (interim) => setTranscript(interim),
       (finalText) => {
@@ -744,8 +864,8 @@ export const App: React.FC = () => {
         </div>
 
         <div className="status-cluster">
-          <span className={`status-pill${speechReady ? ' ok' : ''}`}>
-            {speechReady ? 'SPEECH: READY' : 'TEXT MODE'}
+          <span className={`status-pill${useRawStudioMic || speechReady ? ' ok' : ''}`}>
+            {useRawStudioMic ? 'STUDIO MIC: RAW' : speechReady ? 'SPEECH: READY' : 'TEXT MODE'}
           </span>
           <span
             className={`status-pill${engineMode === 'gemini' && apiKey.trim() ? ' ok' : ' amber'}`}
@@ -813,7 +933,13 @@ export const App: React.FC = () => {
             </div>
           </div>
           <span className="ptt-caption">
-            {isListening ? 'LISTENING… TAP TO STOP' : 'PUSH TO TALK // SPEAK OR TYPE'}
+            {isListening
+              ? useRawStudioMic
+                ? 'STUDIO MIC LIVE… TAP TO SEND'
+                : 'LISTENING… TAP TO STOP'
+              : useRawStudioMic
+                ? 'TAP TO TALK // RAW STUDIO MIC'
+                : 'PUSH TO TALK // SPEAK OR TYPE'}
           </span>
         </div>
 

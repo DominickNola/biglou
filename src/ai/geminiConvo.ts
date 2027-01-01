@@ -95,6 +95,7 @@ export interface GeminiRawAction {
 }
 
 export interface GeminiConvoResponse {
+  readonly heard?: string;
   readonly reply: string;
   readonly commands: readonly ParsedCommand[];
   readonly latencyMs: number;
@@ -486,6 +487,10 @@ function buildSystemInstruction(persona: LouPersona): string {
 const RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
+    heard: {
+      type: 'STRING',
+      description: 'Short verbatim transcript of what the user said (when audio input is provided).',
+    },
     reply: {
       type: 'STRING',
       description: 'Big Lou spoken studio response (1-2 concise sentences).',
@@ -566,7 +571,8 @@ export async function askBigLouGemini(params: {
   readonly apiKey: string;
   readonly model: string;
   readonly persona: LouPersona;
-  readonly userText: string;
+  readonly userText?: string;
+  readonly audioInput?: { readonly base64: string; readonly mimeType: string };
   readonly snapshot: ArrangementSnapshot;
   readonly history: readonly ConvoMessage[];
 }): Promise<GeminiConvoResponse> {
@@ -593,15 +599,26 @@ export async function askBigLouGemini(params: {
     if (recent.length > 0 && recent[recent.length - 1].role === role) continue;
     recent.push({ role, parts: [{ text: m.text }] });
   }
-  // Ensure history ends on a model turn so appending current user turn stays strictly alternating
   if (recent.length > 0 && recent[recent.length - 1].role === 'user') {
     recent.pop();
   }
 
-  const currentUserPayload = [
-    `LIVE ARRANGEMENT SNAPSHOT:\n${JSON.stringify(params.snapshot)}`,
-    `USER SAYS: "${params.userText}"`,
-  ].join('\n\n');
+  const userParts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+  if (params.audioInput) {
+    userParts.push({
+      text: `LIVE ARRANGEMENT SNAPSHOT:\n${JSON.stringify(params.snapshot)}\n\nListen to the attached studio voice clip, transcribe it briefly into "heard", and respond musically with "reply" and "actions".`,
+    });
+    userParts.push({
+      inlineData: {
+        mimeType: params.audioInput.mimeType,
+        data: params.audioInput.base64,
+      },
+    });
+  } else {
+    userParts.push({
+      text: `LIVE ARRANGEMENT SNAPSHOT:\n${JSON.stringify(params.snapshot)}\n\nUSER SAYS: "${params.userText ?? ''}"`,
+    });
+  }
 
   const requestBody = JSON.stringify({
     systemInstruction: {
@@ -609,7 +626,7 @@ export async function askBigLouGemini(params: {
     },
     contents: [
       ...recent,
-      { role: 'user', parts: [{ text: currentUserPayload }] },
+      { role: 'user', parts: userParts },
     ],
     generationConfig: {
       responseMimeType: 'application/json',
@@ -623,7 +640,7 @@ export async function askBigLouGemini(params: {
   for (const modelId of modelsToTry) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(key)}`;
     const controller = new AbortController();
-    const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 18000) : null;
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 22000) : null;
 
     try {
       const res = await fetch(url, {
@@ -664,6 +681,7 @@ export async function askBigLouGemini(params: {
       }
 
       const parsed = JSON.parse(rawText) as {
+        heard?: string;
         reply?: string;
         actions?: GeminiRawAction[];
       };
@@ -672,6 +690,7 @@ export async function askBigLouGemini(params: {
       const t1 = typeof performance !== 'undefined' ? performance.now() : 0;
 
       return {
+        heard: parsed.heard?.trim(),
         reply: (parsed.reply || 'Done—updated the timeline.').trim(),
         commands,
         latencyMs: Math.round(t1 - t0),
