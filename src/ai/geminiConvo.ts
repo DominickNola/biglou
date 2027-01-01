@@ -27,27 +27,35 @@ import {
 } from '../engine/types';
 import { buildCommandChip } from '../engine/voiceComms';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 export const GEMINI_MODEL_OPTIONS: readonly { readonly id: string; readonly label: string }[] =
   Object.freeze([
-    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Auto-Fallback Enabled)' },
-    { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Stable)' },
-    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Reliable)' },
-    { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Ultra-Fast)' },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Fastest & Low Latency)' },
+    { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Stable Smart)' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Most Intelligent)' },
+    { id: 'gemini-helium', label: 'Gemini Helium (Fast Next-Gen)' },
   ]);
 
 const FALLBACK_MODEL_CHAIN: readonly string[] = Object.freeze([
-  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
   'gemini-3.6-flash',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-helium',
+  'gemini-3.8-flash',
 ]);
+
+export function sanitizeGeminiModel(saved: string): string {
+  const trimmed = saved.trim();
+  if (GEMINI_MODEL_OPTIONS.some((m) => m.id === trimmed)) {
+    return trimmed;
+  }
+  return DEFAULT_GEMINI_MODEL;
+}
 
 function buildModelTryList(primary: string): string[] {
   const seen = new Set<string>();
   const list: string[] = [];
-  for (const m of [primary, ...FALLBACK_MODEL_CHAIN]) {
+  for (const m of [sanitizeGeminiModel(primary), ...FALLBACK_MODEL_CHAIN]) {
     if (m && !seen.has(m)) {
       seen.add(m);
       list.push(m);
@@ -568,14 +576,27 @@ export async function askBigLouGemini(params: {
     throw new Error('Add a free Google AI Studio API key in Settings (⚙) to use Gemini Convo Mode.');
   }
 
-  // Keep last 8 real messages (skip past network error bubbles so history stays clean)
-  const recent = params.history
-    .filter((m) => !m.id.startsWith('err_') && !m.text.startsWith("Couldn't reach Gemini"))
-    .slice(-8)
-    .map((m) => ({
-      role: m.role === 'user' ? 'user' : 'model',
-      parts: [{ text: m.text }],
-    }));
+  // Keep last 8 real messages (skip boot welcome & network error bubbles, and keep user/model turns alternating)
+  const filtered = params.history
+    .filter(
+      (m) =>
+        m.id !== 'welcome_lou' &&
+        !m.id.startsWith('err_') &&
+        !m.text.startsWith("Couldn't reach Gemini")
+    )
+    .slice(-8);
+
+  const recent: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  for (const m of filtered) {
+    const role: 'user' | 'model' = m.role === 'user' ? 'user' : 'model';
+    if (recent.length === 0 && role === 'model') continue;
+    if (recent.length > 0 && recent[recent.length - 1].role === role) continue;
+    recent.push({ role, parts: [{ text: m.text }] });
+  }
+  // Ensure history ends on a model turn so appending current user turn stays strictly alternating
+  if (recent.length > 0 && recent[recent.length - 1].role === 'user') {
+    recent.pop();
+  }
 
   const currentUserPayload = [
     `LIVE ARRANGEMENT SNAPSHOT:\n${JSON.stringify(params.snapshot)}`,
@@ -591,7 +612,6 @@ export async function askBigLouGemini(params: {
       { role: 'user', parts: [{ text: currentUserPayload }] },
     ],
     generationConfig: {
-      temperature: params.persona === 'co-producer' ? 0.55 : 0.25,
       responseMimeType: 'application/json',
       responseSchema: RESPONSE_SCHEMA,
     },
@@ -622,8 +642,12 @@ export async function askBigLouGemini(params: {
           // ignore parse failure
         }
         lastError = errMsg;
-        // Auto-cascade on transient overload (503), rate limit (429), or retired/missing model (404)
-        if (res.status === 503 || res.status === 429 || res.status === 404) {
+        const canFallback =
+          res.status === 503 ||
+          res.status === 429 ||
+          res.status === 404 ||
+          /no longer available|high demand|overload|not found|deprecated/i.test(errMsg);
+        if (canFallback) {
           continue;
         }
         throw new Error(errMsg);
@@ -657,7 +681,10 @@ export async function askBigLouGemini(params: {
         lastError = `${modelId} timed out under load.`;
         continue;
       }
-      if (err instanceof Error && !/503|429|404|demand|overload/i.test(err.message)) {
+      if (
+        err instanceof Error &&
+        !/503|429|404|demand|overload|no longer available|not found|deprecated/i.test(err.message)
+      ) {
         throw err;
       }
       lastError = err instanceof Error ? err.message : lastError;
@@ -700,12 +727,17 @@ export async function testGeminiConnection(
           // ignore
         }
         lastDetail = detail;
-        if (res.status === 503 || res.status === 429 || res.status === 404) {
+        const canFallback =
+          res.status === 503 ||
+          res.status === 429 ||
+          res.status === 404 ||
+          /no longer available|high demand|overload|not found|deprecated/i.test(detail);
+        if (canFallback) {
           continue;
         }
         return { ok: false, message: detail };
       }
-      const note = modelId === model ? modelId : `${modelId} (auto-fallback while ${model} is busy)`;
+      const note = modelId === model ? modelId : `${modelId} (auto-fallback)`;
       return { ok: true, message: `Connected via ${note} — Big Lou is online!` };
     } catch (err) {
       lastDetail = err instanceof Error ? err.message : 'Network error connecting to Gemini API.';

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { askBigLouGemini, DEFAULT_GEMINI_MODEL } from './ai/geminiConvo';
+import { askBigLouGemini, DEFAULT_GEMINI_MODEL, sanitizeGeminiModel } from './ai/geminiConvo';
 import { BigLouAudioEngine } from './audio/audioEngine';
 import { LouVoiceController } from './audio/louVoice';
 import { isSpeechSupported, SpeechController } from './audio/speechInput';
@@ -88,7 +88,7 @@ export const App: React.FC = () => {
   // Sprint 2: Conversational Gemini state
   const [apiKey, setApiKey] = useState(() => safeStorageGet(LS_API_KEY, ''));
   const [geminiModel, setGeminiModel] = useState(() =>
-    safeStorageGet(LS_MODEL, DEFAULT_GEMINI_MODEL)
+    sanitizeGeminiModel(safeStorageGet(LS_MODEL, DEFAULT_GEMINI_MODEL))
   );
   const [persona, setPersona] = useState<LouPersona>(() =>
     safeStorageGet(LS_PERSONA, 'co-producer') === 'technical' ? 'technical' : 'co-producer'
