@@ -12,6 +12,7 @@
  *  - Handles common Web Speech API homophones ("bar to" -> "bar 2", "for bars" -> "4 bars")
  */
 
+import { computeUpcomingPhraseRange } from './arrangementSnapshot';
 import {
   ActionChip,
   DENSITY_LABELS,
@@ -29,11 +30,18 @@ import {
   PhrasingCode,
   RATE_LABELS,
   RateCode,
+  RightDockTab,
   SCALE_MODE_LABELS,
   ScaleMode,
   TrackId,
   VerbCode,
 } from './types';
+
+export interface ParseHorizonContext {
+  readonly playheadBar?: number;
+  readonly loopStartBar?: number;
+  readonly loopEndBar?: number;
+}
 
 export interface CommandGuideGroup {
   readonly title: string;
@@ -184,7 +192,7 @@ function detectVerb(clause: string, hasTarget: boolean): VerbCode {
   if (/^\s*(?:undo|back)\b/.test(clause)) return VerbCode.UNDO;
   if (/^\s*redo\b/.test(clause)) return VerbCode.REDO;
   if (/\bexport\b/.test(clause)) return VerbCode.EXPORT;
-  if (/\b(?:show|open|view)\s+(?:mixer|log)\b/.test(clause)) return VerbCode.VIEW;
+  if (/\b(?:show|open|view)\s+(?:mixer|log|convo|chat)\b/.test(clause)) return VerbCode.VIEW;
   if (/^\s*(?:play|start)\b/.test(clause) && !hasTarget) return VerbCode.PLAY;
   if (/^\s*(?:stop|pause)\b/.test(clause) && !hasTarget) return VerbCode.STOP;
   if (/\b(?:tempo|bpm)\b/.test(clause)) return VerbCode.TEMPO;
@@ -215,10 +223,36 @@ function detectVerb(clause: string, hasTarget: boolean): VerbCode {
   return VerbCode.NONE;
 }
 
-function detectRange(clause: string): { startBar?: number; endBar?: number; destBar?: number } {
+function detectRange(
+  clause: string,
+  ctx?: ParseHorizonContext
+): { startBar?: number; endBar?: number; destBar?: number } {
+  const playheadBar = ctx?.playheadBar ?? 1;
+  const loopStartBar = ctx?.loopStartBar ?? 1;
+  const loopEndBar = ctx?.loopEndBar ?? 16;
+
   // Explicit destination for COPY/MOVE: "...to bar 9"
   const destMatch = clause.match(/\bto\s+bar\s+(\d+)\b/);
   const destBar = destMatch ? clampBar(parseInt(destMatch[1], 10)) : undefined;
+
+  // Relative horizon conducting phrases ("next bar", "next 4 bars", "next phrase", "on the turnaround")
+  if (/\b(?:on\s+the\s+turnaround|turnaround|last\s+bar)\b/.test(clause)) {
+    return { startBar: loopEndBar, endBar: loopEndBar, destBar };
+  }
+  const nextNBars = clause.match(/\bnext\s+(\d+)\s+bars?\b/);
+  if (nextNBars) {
+    const len = Math.max(1, Math.min(16, parseInt(nextNBars[1], 10)));
+    const [startBar, endBar] = computeUpcomingPhraseRange(playheadBar, loopStartBar, loopEndBar, len);
+    return { startBar, endBar, destBar };
+  }
+  if (/\bnext\s+phrase\b/.test(clause)) {
+    const [startBar, endBar] = computeUpcomingPhraseRange(playheadBar, loopStartBar, loopEndBar, 4);
+    return { startBar, endBar, destBar };
+  }
+  if (/\bnext\s+bar\b/.test(clause)) {
+    const nextBar = playheadBar >= loopEndBar ? loopStartBar : clampBar(playheadBar + 1);
+    return { startBar: nextBar, endBar: nextBar, destBar };
+  }
 
   // Explicit span: "bars 5 to 8" or "bar 1 to 4" or "bars 1 through 8"
   const spanMatch = clause.match(/\bbars?\s+(\d+)\s+(?:to|through|thru)\s+(\d+)\b/);
@@ -324,7 +358,7 @@ function detectModifiers(clause: string): {
   return { feel, density, motion, rate, dynamics, phrasing, humanizeAmount };
 }
 
-function buildChip(cmd: Omit<ParsedCommand, 'chip'>): ActionChip {
+export function buildCommandChip(cmd: Omit<ParsedCommand, 'chip'>): ActionChip {
   const colorToken =
     cmd.trackId !== undefined ? TRACK_COLORS[cmd.trackId] : 'system';
 
@@ -354,6 +388,7 @@ function buildChip(cmd: Omit<ParsedCommand, 'chip'>): ActionChip {
     [VerbCode.REDO]: 'REDO',
     [VerbCode.EXPORT]: 'EXPORT',
     [VerbCode.VIEW]: 'VIEW',
+    [VerbCode.WRITE_CUSTOM]: 'CUSTOM',
   };
 
   let targetLabel = '';
@@ -395,6 +430,9 @@ function buildChip(cmd: Omit<ParsedCommand, 'chip'>): ActionChip {
   }
   if (cmd.levelValue !== undefined) mods.push(`${cmd.levelValue}%`);
   if (cmd.levelDelta !== undefined) mods.push(cmd.levelDelta > 0 ? '+LEVEL' : '-LEVEL');
+  if (cmd.customNotes && cmd.customNotes.length > 0) {
+    mods.push(`${cmd.customNotes.length} NOTES`);
+  }
 
   return {
     verbLabel: verbNames[cmd.verb],
@@ -408,7 +446,10 @@ function buildChip(cmd: Omit<ParsedCommand, 'chip'>): ActionChip {
 /**
  * Parses an utterance into an ordered array of collision-free ParsedCommands.
  */
-export function parseVoiceUtterance(rawText: string): ParsedCommand[] {
+export function parseVoiceUtterance(
+  rawText: string,
+  ctx?: ParseHorizonContext
+): ParsedCommand[] {
   const sanitized = sanitizeSpeech(rawText);
   if (!sanitized) return [];
 
@@ -422,7 +463,7 @@ export function parseVoiceUtterance(rawText: string): ParsedCommand[] {
     const verb = detectVerb(clause, hasTarget);
     if (verb === VerbCode.NONE) continue;
 
-    const range = detectRange(clause);
+    const range = detectRange(clause, ctx);
     const mods = detectModifiers(clause);
 
     const trackId = target.trackId ?? (needsTrack(verb) ? lastTrack : undefined);
@@ -474,9 +515,11 @@ export function parseVoiceUtterance(rawText: string): ParsedCommand[] {
       else if (/\b(?:up|louder|higher)\b/.test(clause)) levelDelta = 15;
     }
 
-    let viewTarget: 'mixer' | 'log' | undefined;
+    let viewTarget: RightDockTab | undefined;
     if (verb === VerbCode.VIEW) {
-      viewTarget = /\blog\b/.test(clause) ? 'log' : 'mixer';
+      if (/\b(?:convo|chat)\b/.test(clause)) viewTarget = 'convo';
+      else if (/\blog\b/.test(clause)) viewTarget = 'log';
+      else viewTarget = 'mixer';
     }
 
     const baseCmd: Omit<ParsedCommand, 'chip'> = {
@@ -506,11 +549,24 @@ export function parseVoiceUtterance(rawText: string): ParsedCommand[] {
 
     results.push({
       ...baseCmd,
-      chip: buildChip(baseCmd),
+      chip: buildCommandChip(baseCmd),
     });
   }
 
   return results;
+}
+
+/**
+ * Hybrid Fast-Path detector: returns true ONLY for ultra-short, unmistakable
+ * reflex commands (play, stop, undo, redo, mute/solo a track, export midi)
+ * so they execute in <1ms locally even when Gemini Convo Mode is active.
+ */
+export function isInstantReflexCommand(rawText: string): boolean {
+  const s = rawText.toLowerCase().trim().replace(/[.!?]+$/g, '');
+  if (!s || s.split(/\s+/).length > 3) return false;
+  return /^(?:play|start|stop|pause|undo|redo|export\s+midi|(?:mute|unmute|solo|unsolo)\s+(?:chords?|melody|bass|drums?|hats?))$/.test(
+    s
+  );
 }
 
 function needsTrack(verb: VerbCode): boolean {

@@ -6,6 +6,7 @@
  */
 
 import {
+  createCustomNotesClip,
   defaultClipParams,
   generateClip,
   rehumanizeClip,
@@ -28,8 +29,10 @@ import {
   ParsedCommand,
   PhrasingCode,
   RateCode,
+  RightDockTab,
   SCALE_MODE_LABELS,
   ScaleMode,
+  STEPS_PER_BAR,
   TrackId,
   TrackMixerState,
   VerbCode,
@@ -60,7 +63,10 @@ export function createStarterArrangement(schedule: DoubleBufferSchedule): Arrang
     mixer: initialMixer,
     masterVolume: 0.85,
     masterMuted: false,
+    louVoxVolume: 0.85,
+    louVoxMuted: false,
     selectedClipId: null,
+    incomingClipIds: [],
   };
 
   // 1. Chords on bars 1-8 (SATB voice-led foundation)
@@ -173,7 +179,7 @@ export interface ExecutionSideEffects {
   play?: boolean;
   stop?: boolean;
   exportMidi?: boolean;
-  viewTarget?: 'mixer' | 'log';
+  viewTarget?: RightDockTab;
   undo?: boolean;
   redo?: boolean;
 }
@@ -187,16 +193,18 @@ export interface ExecuteBatchResult {
 /**
  * Executes an ordered list of collision-free ParsedCommands against ArrangementState,
  * updating the DoubleBufferSchedule cleanly between commands so chained voice prompts
- * (e.g. "put bass on bar 1, then put melody on bar 5") immediately share cross-track O(1) context!
+ * immediately share cross-track O(1) context.
  */
 export function executeCommandBatch(
   initialState: ArrangementState,
   commands: readonly ParsedCommand[],
-  schedule: DoubleBufferSchedule
+  schedule: DoubleBufferSchedule,
+  livePlayheadBar?: number
 ): ExecuteBatchResult {
   let state = initialState;
   const logs: LogEntry[] = [];
   const effects: ExecutionSideEffects = {};
+  const newlyIncoming = new Set<string>(initialState.incomingClipIds);
 
   for (let i = 0; i < commands.length; i++) {
     const cmd = commands[i];
@@ -340,12 +348,17 @@ export function executeCommandBatch(
         const pruned = removeOverlappingClips(state.clips, trackId, startBar, endBar);
         const activeLabel = `${DENSITY_LABELS[params.density]} ${FEEL_LABELS[params.feel]}`;
 
+        if (livePlayheadBar !== undefined && startBar !== livePlayheadBar) {
+          newlyIncoming.add(clip.id);
+        }
+
         state = {
           ...state,
           clips: [...pruned, clip],
           mixer: updateMixerTrack(state.mixer, trackId, { activeLabel }),
           selectedClipId: clip.id,
           loopEndBar: Math.max(state.loopEndBar, endBar),
+          incomingClipIds: Array.from(newlyIncoming),
         };
         schedule.commit(state);
 
@@ -354,6 +367,49 @@ export function executeCommandBatch(
           timestamp: ts,
           text: `"${cmd.rawClause}"`,
           detail: `Solved ${clip.notes.length} notes (${clip.solveTimeMs}ms) → ${clip.name}`,
+          solveMs: clip.solveTimeMs,
+          colorToken: cmd.chip.colorToken,
+        });
+        break;
+      }
+
+      case VerbCode.WRITE_CUSTOM: {
+        const trackId = cmd.trackId ?? TrackId.MELODY;
+        const customNotes = cmd.customNotes ?? [];
+        if (customNotes.length === 0) break;
+
+        const activeSlot = schedule.getActiveSlot();
+        const clip = createCustomNotesClip(
+          trackId,
+          customNotes,
+          state.keyTonic,
+          state.keyMode,
+          activeSlot,
+          cmd.customClipName,
+          cmd.humanizeAmount ?? 35
+        );
+        const pruned = removeOverlappingClips(state.clips, trackId, clip.startBar, clip.endBar);
+        if (livePlayheadBar !== undefined && clip.startBar !== livePlayheadBar) {
+          newlyIncoming.add(clip.id);
+        }
+
+        state = {
+          ...state,
+          clips: [...pruned, clip],
+          mixer: updateMixerTrack(state.mixer, trackId, {
+            activeLabel: cmd.customClipName || 'Lou Custom',
+          }),
+          selectedClipId: clip.id,
+          loopEndBar: Math.max(state.loopEndBar, clip.endBar),
+          incomingClipIds: Array.from(newlyIncoming),
+        };
+        schedule.commit(state);
+
+        logs.push({
+          id,
+          timestamp: ts,
+          text: `Custom MIDI → ${clip.name}`,
+          detail: `Audited ${clip.notes.length} notes (${clip.solveTimeMs}ms O(1))`,
           solveMs: clip.solveTimeMs,
           colorToken: cmd.chip.colorToken,
         });
@@ -394,13 +450,21 @@ export function executeCommandBatch(
             activeSlot,
             1
           );
+          if (livePlayheadBar !== undefined && regenerated.startBar !== livePlayheadBar) {
+            newlyIncoming.add(regenerated.id);
+          }
           nextClips = nextClips.map((c) => (c.id === orig.id ? regenerated : c));
           lastCreatedId = regenerated.id;
           totalNotes += regenerated.notes.length;
           totalMs += regenerated.solveTimeMs;
         }
 
-        state = { ...state, clips: nextClips, selectedClipId: lastCreatedId };
+        state = {
+          ...state,
+          clips: nextClips,
+          selectedClipId: lastCreatedId,
+          incomingClipIds: Array.from(newlyIncoming),
+        };
         schedule.commit(state);
         logs.push({
           id,
@@ -418,21 +482,54 @@ export function executeCommandBatch(
         if (trackId === undefined) break;
         const startBar = cmd.startBar ?? 1;
         const endBar = cmd.endBar ?? 16;
-        const before = state.clips.length;
-        const remaining = removeOverlappingClips(state.clips, trackId, startBar, endBar);
+        const eraseStepStart = (startBar - 1) * STEPS_PER_BAR;
+        const eraseStepEnd = endBar * STEPS_PER_BAR; // exclusive
+
+        const nextClips: MidiClip[] = [];
+        let affected = 0;
+
+        for (const c of state.clips) {
+          if (c.trackId !== trackId || c.endBar < startBar || c.startBar > endBar) {
+            nextClips.push(c);
+            continue;
+          }
+          affected++;
+          // If completely covered by erase range, remove clip
+          if (c.startBar >= startBar && c.endBar <= endBar) {
+            continue;
+          }
+          // Surgical bar trim: keep notes outside [eraseStepStart, eraseStepEnd)
+          const keptNotes = c.notes.filter(
+            (n) => n.step < eraseStepStart || n.step >= eraseStepEnd
+          );
+          if (keptNotes.length === 0) continue;
+
+          const newStartBar =
+            c.startBar >= startBar && c.startBar <= endBar ? endBar + 1 : c.startBar;
+          const newEndBar =
+            c.endBar >= startBar && c.endBar <= endBar ? startBar - 1 : c.endBar;
+
+          nextClips.push({
+            ...c,
+            startBar: Math.min(newStartBar, newEndBar),
+            endBar: Math.max(newStartBar, newEndBar),
+            notes: keptNotes,
+          });
+        }
+
         state = {
           ...state,
-          clips: remaining,
-          selectedClipId: remaining.some((c) => c.id === state.selectedClipId)
+          clips: nextClips,
+          selectedClipId: nextClips.some((c) => c.id === state.selectedClipId)
             ? state.selectedClipId
-            : (remaining[0]?.id ?? null),
+            : (nextClips[0]?.id ?? null),
         };
         schedule.commit(state);
         logs.push({
           id,
           timestamp: ts,
-          text: `Erased ${before - remaining.length} clip(s) on ${cmd.chip.targetLabel}`,
-          detail: `Bars ${startBar}–${endBar}`,
+          text: `Cleared ${cmd.chip.targetLabel || 'TRACK'} on Bars ${startBar}–${endBar}`,
+          detail: `${affected} clip(s) updated`,
           solveMs: 0.1,
           colorToken: cmd.chip.colorToken,
         });

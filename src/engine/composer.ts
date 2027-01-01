@@ -21,6 +21,7 @@ import { applyMaestroPhrasing, ContourRole, sampleMaestroInterval } from './maes
 import { BinaryScheduleSlot } from './scheduleBuffer';
 import {
   ClipParams,
+  CustomNoteSpec,
   DENSITY_LABELS,
   DensityCode,
   DrumLane,
@@ -652,3 +653,103 @@ export function rehumanizeClip(
     }),
   };
 }
+
+/**
+ * Compiles custom MIDI notes (e.g., from Conversational Gemini's write_custom_notes tool)
+ * into a first-class MidiClip while running strict O(1) Burstein & Straus cross-track
+ * rule tagging (m2 friction, chord tone, tension, passing) + optional MAESTRO LITE phrasing.
+ */
+export function createCustomNotesClip(
+  trackId: TrackId,
+  customNotes: readonly CustomNoteSpec[],
+  tonicPc: number,
+  mode: ScaleMode,
+  contextSlot: BinaryScheduleSlot | null,
+  clipName?: string,
+  humanizeAmount = 35
+): MidiClip {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+  const scaleMask = getScaleMask(tonicPc, mode);
+
+  let minBar = 16;
+  let maxBar = 1;
+  const notes: MidiNoteEvent[] = [];
+
+  for (let i = 0; i < customNotes.length; i++) {
+    const spec = customNotes[i];
+    const bar = Math.max(1, Math.min(16, Math.round(spec.bar)));
+    const sub = Math.max(0, Math.min(15, Math.round(spec.stepInBar)));
+    const midi = Math.max(24, Math.min(108, Math.round(spec.midi)));
+    const durSteps = Math.max(0.25, Math.min(16, spec.durSteps));
+    const globalStep = (bar - 1) * STEPS_PER_BAR + sub;
+
+    if (bar < minBar) minBar = bar;
+    if (bar > maxBar) maxBar = bar;
+
+    let tag = RuleTagCode.CHORD_TONE;
+    if (trackId !== TrackId.DRUMS) {
+      const pc = ((midi % 12) + 12) % 12;
+      const activeChordMask = contextSlot ? contextSlot.chordMaskGrid[globalStep] : 0;
+      const activeBassMidi = contextSlot ? contextSlot.bassPitchGrid[globalStep] : 0;
+      const activeBassPc = activeBassMidi > 0 ? activeBassMidi % 12 : -1;
+
+      if (activeBassPc >= 0 && pcInMask(pc, FRICTION_MASK_LUT[activeBassPc])) {
+        const ic = (((pc - activeBassPc) % 12) + 12) % 12;
+        tag = ic === 1 || ic === 11 ? RuleTagCode.M2_FRICTION : RuleTagCode.TENSION;
+      } else if (activeChordMask !== 0 && pcInMask(pc, activeChordMask)) {
+        tag = RuleTagCode.CHORD_TONE;
+      } else if (pcInMask(pc, scaleMask)) {
+        tag = RuleTagCode.PASSING;
+      } else {
+        tag = RuleTagCode.TENSION;
+      }
+    } else {
+      tag = midi === 36 ? RuleTagCode.ROOT_ANCHOR : RuleTagCode.NONE;
+    }
+
+    const phrasing = applyMaestroPhrasing(
+      spec.velocity ?? 96,
+      sub,
+      globalStep & 63,
+      tag === RuleTagCode.M2_FRICTION || tag === RuleTagCode.TENSION
+        ? ContourRole.PEAK
+        : ContourRole.NEUTRAL,
+      humanizeAmount > 0 ? PhrasingCode.HUMAN : PhrasingCode.STRICT,
+      humanizeAmount
+    );
+
+    notes.push({
+      id: `ai_${trackId}_${bar}_${sub}_${i}`,
+      step: globalStep,
+      durSteps,
+      midi,
+      velocity: phrasing.velocity,
+      microOffsetMs: phrasing.microOffsetMs,
+      ruleTag: tag,
+    });
+  }
+
+  if (notes.length === 0) {
+    minBar = 1;
+    maxBar = 4;
+  }
+
+  notes.sort((a, b) => a.step - b.step);
+  const t1 = typeof performance !== 'undefined' ? performance.now() : 0;
+  const solveTimeMs = Math.max(0.1, Math.round((t1 - t0) * 100) / 100);
+  const numBars = maxBar - minBar + 1;
+
+  const baseParams = defaultClipParams(trackId, 777);
+  return {
+    id: `clip_ai_${trackId}_${minBar}_${maxBar}_${Date.now().toString(36)}`,
+    trackId,
+    name: clipName ? `${clipName.toUpperCase()} (${numBars} BARS)` : `LOU_CUSTOM (${numBars} BARS)`,
+    startBar: minBar,
+    endBar: maxBar,
+    params: { ...baseParams, humanizeAmount },
+    notes,
+    solveTimeMs,
+    rulesetSummary: 'Gemini Custom Notes + Burstein & Straus O(1) Rule Audit',
+  };
+}
+

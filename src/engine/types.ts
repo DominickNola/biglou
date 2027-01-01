@@ -60,6 +60,34 @@ export const enum VerbCode {
   REDO = 22,
   EXPORT = 23,
   VIEW = 24,
+  WRITE_CUSTOM = 25,
+}
+
+export type LouPersona = 'co-producer' | 'technical';
+export type EngineMode = 'local' | 'gemini';
+export type RightDockTab = 'convo' | 'mixer' | 'log';
+
+export interface CustomNoteSpec {
+  /** 1-based bar (1..16) */
+  readonly bar: number;
+  /** 0-based 16th-note step inside bar (0..15) */
+  readonly stepInBar: number;
+  /** MIDI pitch 24..108 (for DRUMS: 36=Kick, 38=Snare, 42=CHat, 46=OHat, 39=Perc) */
+  readonly midi: number;
+  /** Duration in 16th-note steps (0.25..16) */
+  readonly durSteps: number;
+  /** Optional MIDI velocity 1..127 */
+  readonly velocity?: number;
+}
+
+export interface ConvoMessage {
+  readonly id: string;
+  readonly role: 'user' | 'lou';
+  readonly timestamp: string;
+  readonly text: string;
+  readonly chips?: readonly ActionChip[];
+  readonly engine: EngineMode;
+  readonly latencyMs?: number;
 }
 
 export const enum FeelCode {
@@ -291,7 +319,9 @@ export interface ParsedCommand {
   readonly levelValue?: number; // 0..100 or relative delta
   readonly levelDelta?: number;
   readonly loopEnabled?: boolean;
-  readonly viewTarget?: 'mixer' | 'log';
+  readonly viewTarget?: RightDockTab;
+  readonly customNotes?: readonly CustomNoteSpec[];
+  readonly customClipName?: string;
   readonly rawClause: string;
   readonly chip: ActionChip;
 }
@@ -316,5 +346,10 @@ export interface ArrangementState {
   readonly mixer: readonly [TrackMixerState, TrackMixerState, TrackMixerState, TrackMixerState];
   readonly masterVolume: number; // 0..1
   readonly masterMuted: boolean;
+  /** Independent volume fader & mute for Big Lou's spoken voice (zero auto-ducking) */
+  readonly louVoxVolume: number; // 0..1
+  readonly louVoxMuted: boolean;
   readonly selectedClipId: string | null;
+  /** Clips queued/written ahead of the live playhead for subtle INCOMING indicator */
+  readonly incomingClipIds: readonly string[];
 }

@@ -181,11 +181,12 @@ export const Timeline: React.FC<TimelineProps> = ({
                   const leftPct = ((clip.startBar - 1) / TOTAL_BARS) * 100;
                   const widthPct = ((clip.endBar - clip.startBar + 1) / TOTAL_BARS) * 100;
                   const isSelected = clip.id === state.selectedClipId;
+                  const isIncoming = state.incomingClipIds.includes(clip.id);
 
                   return (
                     <div
                       key={clip.id}
-                      className={`midi-clip${isSelected ? ' selected' : ''}`}
+                      className={`midi-clip${isSelected ? ' selected' : ''}${isIncoming ? ' incoming' : ''}`}
                       style={
                         {
                           left: `calc(${leftPct}% + 2px)`,
@@ -201,7 +202,10 @@ export const Timeline: React.FC<TimelineProps> = ({
                         if (e.key === 'Enter' || e.key === ' ') onSelectClip(clip.id);
                       }}
                     >
-                      <div className="clip-head">{clip.name}</div>
+                      <div className="clip-head">
+                        <span className="clip-head-name">{clip.name}</span>
+                        {isIncoming && <span className="incoming-pill">INCOMING</span>}
+                      </div>
                       <ClipMiniPreview clip={clip} />
                     </div>
                   );

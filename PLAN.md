@@ -35,19 +35,19 @@ Every feature, UI element, and optimization must serve four non-negotiable goals
 - Lock-free `DoubleBufferSchedule`, Burstein & Straus `O(1)` harmonic LUTs, starter MAESTRO LITE phrasing tables, cross-track MIDI composer, collision-free Voice Comms parser, Format-1 480-PPQ `.mid` exporter, Web Audio lookahead synths, and Web MIDI Out (`Ch 1, 2, 3, 10`).
 - Hardware Ash UI with 16-bar timeline, annotated Piano Roll, two-way resizable `[ LOG | MIXER ]` dock, and interactive `?` Voice Comms Cheat Sheet.
 
-### Sprint 2 — Phrase-Forward Conducting & iPad Field Polish *(Next)*
-- Incorporate first round of real iPad Safari touch & voice testing notes.
-- **Relative Horizon Conducting Grammar:** Support `"next bar"`, `"next 4 bars"`, `"next 8 bars"`, `"next phrase"`, and `"on the turnaround"` resolved dynamically ahead of the live playhead.
-- **Longer / Rolling Canvas:** Expand timeline canvas (32 / 64 bars or paged rolling window with playhead auto-follow).
-- **Incoming Cue & Quantized Commit:** Subtle "ARMED / INCOMING" highlight on bars conducted ahead of the playhead, plus optional Next-Bar / Next-Loop quantized staging for live performance.
-- **Expanded Palette & Articulation:** Dedicated `ARP` lane/track, richer bass 303 slide/accent behavior, and drum fill commands.
+### Sprint 2 — Conversational Gemini (Phase 2A) & Phrase-Forward Conducting *(In Progress)*
+- **Conversational Gemini Brain (`gemini-3.8-flash`):** Understands free-form musical intent using a live compact Arrangement Snapshot (`bpm`, `key`, `playheadBar`, chord progression, active clips, rule tags, mixer state) + multi-turn conversation memory.
+- **Function Calling into `O(1)` Engine:** Chains high-level DAW tools (`write_clip`, `mutate_clip`, `erase_bars`, `shift_pitch`, `copy_or_move`, `reroll_clip`, `set_mixer`, `set_transport`, `undo`) PLUS `write_custom_notes` (exact custom MIDI notes tagged by Burstein & Straus rules and committed atomically to `DoubleBufferSchedule`).
+- **Hybrid Fast-Path & Atomic Turn Undo:** Reflex commands (`play`, `stop`, `undo`, `redo`, `mute`) still fire locally in `<1ms`; multi-tool Gemini turns group into a single atomic Undo step.
+- **Dedicated `LOU VOX` Mixer Channel (Zero Auto-Ducking):** Independent volume fader + Mute button for Big Lou's spoken replies—your music mix stays 100% untouched.
+- **Persona Toggle & Easy Setup:** Switch between `CO-PRODUCER` (warm studio collaborator) and `TECHNICAL` (concise readout), plus a 3-step Google AI Studio API key setup & live connection test inside `⚙ Settings` (stored strictly in local browser storage).
+- **Relative Horizon Conducting:** Natural playhead-aware placement (`next bar`, `next 4 bars`, `next phrase`, `on the turnaround`) in both Local `O(1)` and Gemini Convo modes, plus visual `INCOMING` bar highlight ahead of the playhead.
 
-### Sprint 3 — Full Textbook Audit & Real MAESTRO v3 LITE Distillation
-- Offline Python distillation pipeline over MAESTRO v3 MIDI files emitting compact (~100–250 KB) `O(1)` JSON DNA cartridges (micro-timing rubato curves, velocity phrasing arcs, chord roll profiles, and Vose-alias melodic/rhythmic transition priors).
-- Plug-in DNA loader so personal MIDI folders can also be distilled into swappable `O(1)` feel packs.
+### Sprint 3 — Extended Horizon, Theory Audit & Real MAESTRO v3 LITE Distillation
+- Longer/rolling timeline horizon (32–64 bars + playhead auto-follow) and optional Next-Bar / Next-Loop quantized commit.
+- Offline Python distillation pipeline over MAESTRO v3 MIDI files emitting compact (~100–250 KB) `O(1)` JSON DNA cartridges (micro-timing rubato curves, velocity phrasing arcs, chord roll profiles, and Vose-alias priors) + personal MIDI DNA loader.
 - Deeper Burstein & Straus common-practice verification (`R1–R11+` voice-leading audit badges inside the Piano Roll inspector).
 
-### Sprint 4 — Optional AI Composer Plug-In & Conversation Mode
-- Optional client-configured **Gemini API** provider (calling the exact same collision-free Action Schema + textbook ruleset) for open-ended natural-language arranging.
-- **Conversation Mode:** Multi-turn studio collaborator with session memory, spoken talk-back, and automatic Web Audio volume ducking while listening/speaking.
+### Sprint 4 — Always-On Live Duplex Voice (`gemini-live-1`) & Studio Bridge
+- Upgrade from turn-based Convo to always-on bidirectional WebRTC/WebSocket live audio (`gemini-live-1` / `gemini-live-duplex-1`) with natural barge-in and async tool calling via lightweight ephemeral-token relay.
 - Optional live bridge into external studio/booth controllers (e.g., `djs-orbital-controller` / Web MIDI sync).

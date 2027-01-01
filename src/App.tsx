@@ -1,20 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { askBigLouGemini, DEFAULT_GEMINI_MODEL } from './ai/geminiConvo';
 import { BigLouAudioEngine } from './audio/audioEngine';
+import { LouVoiceController } from './audio/louVoice';
 import { isSpeechSupported, SpeechController } from './audio/speechInput';
 import { WebMidiBus } from './audio/webMidiOut';
+import { buildArrangementSnapshot } from './engine/arrangementSnapshot';
 import { createStarterArrangement, executeCommandBatch } from './engine/dawStore';
 import { downloadMidiFile } from './engine/midiExport';
 import { DoubleBufferSchedule } from './engine/scheduleBuffer';
 import {
   ArrangementState,
+  ConvoMessage,
+  EngineMode,
   LogEntry,
+  LouPersona,
   NOTE_NAMES,
+  RightDockTab,
   SCALE_MODE_LABELS,
   ScaleMode,
   STEPS_PER_BAR,
   TrackId,
 } from './engine/types';
-import { parseVoiceUtterance } from './engine/voiceComms';
+import { isInstantReflexCommand, parseVoiceUtterance } from './engine/voiceComms';
 import { MixerPanel } from './ui/MixerPanel';
 import { CheatSheetModal, SettingsModal, ThemeId } from './ui/Modals';
 import { PianoRoll } from './ui/PianoRoll';
@@ -23,24 +30,43 @@ import { Timeline } from './ui/Timeline';
 const DEFAULT_PROMPT =
   'Put a sparse 4-bar bass on bar 1, then put a tense chromatic melody on bar 5, and put running 16th hats on bars 1 to 8';
 
+const LS_API_KEY = 'biglou_gemini_api_key';
+const LS_MODEL = 'biglou_gemini_model';
+const LS_PERSONA = 'biglou_persona';
+const LS_THEME = 'biglou_theme';
+
+function safeStorageGet(key: string, fallback: string): string {
+  try {
+    return window.localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeStorageSet(key: string, val: string): void {
+  try {
+    window.localStorage.setItem(key, val);
+  } catch {
+    // ignore private browsing quota errors
+  }
+}
+
+function timeNow(): string {
+  return new Date().toTimeString().slice(0, 8);
+}
+
 export const App: React.FC = () => {
   const scheduleRef = useRef<DoubleBufferSchedule | null>(null);
   const midiBusRef = useRef<WebMidiBus | null>(null);
   const audioRef = useRef<BigLouAudioEngine | null>(null);
   const speechRef = useRef<SpeechController | null>(null);
+  const louVoiceRef = useRef<LouVoiceController | null>(null);
 
-  if (!scheduleRef.current) {
-    scheduleRef.current = new DoubleBufferSchedule();
-  }
-  if (!midiBusRef.current) {
-    midiBusRef.current = new WebMidiBus();
-  }
-  if (!audioRef.current) {
-    audioRef.current = new BigLouAudioEngine(scheduleRef.current, midiBusRef.current);
-  }
-  if (!speechRef.current) {
-    speechRef.current = new SpeechController();
-  }
+  if (!scheduleRef.current) scheduleRef.current = new DoubleBufferSchedule();
+  if (!midiBusRef.current) midiBusRef.current = new WebMidiBus();
+  if (!audioRef.current) audioRef.current = new BigLouAudioEngine(scheduleRef.current, midiBusRef.current);
+  if (!speechRef.current) speechRef.current = new SpeechController();
+  if (!louVoiceRef.current) louVoiceRef.current = new LouVoiceController();
 
   const [state, setState] = useState<ArrangementState>(() =>
     createStarterArrangement(scheduleRef.current!)
@@ -51,20 +77,49 @@ export const App: React.FC = () => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [playheadStep, setPlayheadStep] = useState(64); // Bar 5.1 initial visual position
   const [meters, setMeters] = useState<[number, number, number, number, number]>([0, 0, 0, 0, 0]);
+  const [louSpeaking, setLouSpeaking] = useState(false);
+  const [louMeter, setLouMeter] = useState(0);
 
   const [transcript, setTranscript] = useState(DEFAULT_PROMPT);
   const [isListening, setIsListening] = useState(false);
   const [speechNote, setSpeechNote] = useState<string | null>(null);
   const [autoFire, setAutoFire] = useState(true);
 
-  const [rightTab, setRightTab] = useState<'mixer' | 'log'>('mixer');
+  // Sprint 2: Conversational Gemini state
+  const [apiKey, setApiKey] = useState(() => safeStorageGet(LS_API_KEY, ''));
+  const [geminiModel, setGeminiModel] = useState(() =>
+    safeStorageGet(LS_MODEL, DEFAULT_GEMINI_MODEL)
+  );
+  const [persona, setPersona] = useState<LouPersona>(() =>
+    safeStorageGet(LS_PERSONA, 'co-producer') === 'technical' ? 'technical' : 'co-producer'
+  );
+  const [engineMode, setEngineMode] = useState<EngineMode>(() =>
+    safeStorageGet(LS_API_KEY, '').trim() ? 'gemini' : 'local'
+  );
+  const [isThinking, setIsThinking] = useState(false);
+  const [louError, setLouError] = useState<string | null>(null);
+  const [convo, setConvo] = useState<ConvoMessage[]>([
+    {
+      id: 'welcome_lou',
+      role: 'lou',
+      timestamp: timeNow(),
+      text: 'Big Lou is on the board. Tap PLAY to hear the C minor starter, speak in O(1) Local anytime, or drop a free Google AI Studio key in ⚙ Settings to talk naturally in Gemini Convo mode.',
+      engine: 'local',
+    },
+  ]);
+
+  const [rightTab, setRightTab] = useState<RightDockTab>('mixer');
   const [mixerExpanded, setMixerExpanded] = useState(false);
   const [dockHeightPx, setDockHeightPx] = useState(255);
   const [leftRatio, setLeftRatio] = useState(0.50);
 
   const [showGuide, setShowGuide] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [theme, setTheme] = useState<ThemeId>('hardware-ash');
+  const [theme, setTheme] = useState<ThemeId>(() => {
+    const saved = safeStorageGet(LS_THEME, 'hardware-ash');
+    if (saved === 'spaceprint-bone' || saved === 'obsidian-dark') return saved;
+    return 'hardware-ash';
+  });
   const [midiOutputs, setMidiOutputs] = useState<string[]>([]);
   const [selectedMidiOutput, setSelectedMidiOutput] = useState('');
 
@@ -89,16 +144,54 @@ export const App: React.FC = () => {
 
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const playheadRef = useRef(playheadStep);
+  playheadRef.current = playheadStep;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
 
-  // Sync theme attribute on root element
+  // Persist user preferences cleanly in localStorage
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
+    safeStorageSet(LS_THEME, theme);
   }, [theme]);
 
-  // Connect audio step callback & 60fps meter polling while playing
+  useEffect(() => {
+    safeStorageSet(LS_API_KEY, apiKey);
+  }, [apiKey]);
+
+  useEffect(() => {
+    safeStorageSet(LS_MODEL, geminiModel);
+  }, [geminiModel]);
+
+  useEffect(() => {
+    safeStorageSet(LS_PERSONA, persona);
+  }, [persona]);
+
+  // Lou voice speaking callback
+  useEffect(() => {
+    louVoiceRef.current!.setOnSpeakingChange((speaking) => setLouSpeaking(speaking));
+    return () => louVoiceRef.current?.stop();
+  }, []);
+
+  // Connect audio step callback, auto-clear INCOMING badges on bar entry, & 60fps meter polling
   useEffect(() => {
     const audio = audioRef.current!;
-    audio.setOnStep((step) => setPlayheadStep(step));
+    audio.setOnStep((step) => {
+      setPlayheadStep(step);
+      const currentBar = Math.floor(step / STEPS_PER_BAR) + 1;
+      const curState = stateRef.current;
+      if (curState.incomingClipIds.length > 0) {
+        const stillIncoming = curState.incomingClipIds.filter((id) => {
+          const clip = curState.clips.find((c) => c.id === id);
+          return clip ? clip.startBar !== currentBar : false;
+        });
+        if (stillIncoming.length !== curState.incomingClipIds.length) {
+          setState((prev) => ({ ...prev, incomingClipIds: stillIncoming }));
+        }
+      }
+    });
 
     let rafId = 0;
     const poll = () => {
@@ -107,13 +200,19 @@ export const App: React.FC = () => {
       } else {
         setMeters((prev) => (prev.some((v) => v > 0.01) ? [0, 0, 0, 0, 0] : prev));
       }
+      if (louVoiceRef.current!.isSpeaking()) {
+        const vol = stateRef.current.louVoxMuted ? 0 : stateRef.current.louVoxVolume;
+        const pulse = (0.45 + 0.5 * Math.abs(Math.sin(performance.now() / 85))) * vol;
+        setLouMeter(Math.min(1, pulse));
+      } else {
+        setLouMeter((prev) => (prev > 0.01 ? 0 : prev));
+      }
       rafId = requestAnimationFrame(poll);
     };
     rafId = requestAnimationFrame(poll);
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  // Scan Web MIDI outputs once at boot
   const scanMidi = useCallback(async () => {
     const names = await midiBusRef.current!.init();
     setMidiOutputs([...names]);
@@ -126,8 +225,18 @@ export const App: React.FC = () => {
     void scanMidi();
   }, [scanMidi]);
 
-  // Live parsed action chips preview
-  const parsedPreview = useMemo(() => parseVoiceUtterance(transcript), [transcript]);
+  const displayBar = Math.floor(playheadStep / STEPS_PER_BAR) + 1;
+  const displayBeat = Math.floor((playheadStep % STEPS_PER_BAR) / 4) + 1;
+
+  const parsedPreview = useMemo(
+    () =>
+      parseVoiceUtterance(transcript, {
+        playheadBar: displayBar,
+        loopStartBar: state.loopStartBar,
+        loopEndBar: state.loopEndBar,
+      }),
+    [transcript, displayBar, state.loopStartBar, state.loopEndBar]
+  );
 
   const commitStateWithHistory = useCallback((next: ArrangementState) => {
     setState((prev) => {
@@ -186,44 +295,186 @@ export const App: React.FC = () => {
     setPlayheadStep(loopStartStep);
   }, [state.loopStartBar]);
 
-  const executeUtterance = useCallback(
-    (utterance: string) => {
-      const cmds = parseVoiceUtterance(utterance);
-      if (cmds.length === 0) return;
-
-      const result = executeCommandBatch(state, cmds, scheduleRef.current!);
-      if (result.effects.undo) {
-        handleUndo();
-        return;
-      }
-      if (result.effects.redo) {
-        handleRedo();
-        return;
-      }
-      if (result.nextState !== state) {
-        commitStateWithHistory(result.nextState);
-      }
-      if (result.logs.length > 0) {
-        setLogs((prev) => [...result.logs.slice().reverse(), ...prev].slice(0, 60));
-      }
-      if (result.effects.play) {
+  const applySideEffects = useCallback(
+    (
+      effects: ReturnType<typeof executeCommandBatch>['effects'],
+      nextState: ArrangementState
+    ) => {
+      if (effects.undo) handleUndo();
+      if (effects.redo) handleRedo();
+      if (effects.play) {
         void audioRef.current!.play().then(() => setIsPlaying(true));
       }
-      if (result.effects.stop) {
+      if (effects.stop) {
         audioRef.current!.stop();
         setIsPlaying(false);
       }
-      if (result.effects.exportMidi) {
-        downloadMidiFile(result.nextState);
+      if (effects.exportMidi) {
+        downloadMidiFile(nextState);
       }
-      if (result.effects.viewTarget) {
-        setRightTab(result.effects.viewTarget);
+      if (effects.viewTarget) {
+        setRightTab(effects.viewTarget);
       }
     },
-    [state, commitStateWithHistory, handleUndo, handleRedo]
+    [handleUndo, handleRedo]
   );
 
-  // Keyboard shortcuts (Space = Play/Stop, Cmd/Ctrl+Z = Undo/Redo)
+  const executeUtterance = useCallback(
+    async (utterance: string) => {
+      const cleaned = utterance.trim();
+      if (!cleaned) return;
+      setLouError(null);
+
+      const curState = stateRef.current;
+      const curBar = Math.floor(playheadRef.current / STEPS_PER_BAR) + 1;
+      const useGemini =
+        engineMode === 'gemini' &&
+        apiKey.trim().length > 0 &&
+        !isInstantReflexCommand(cleaned);
+
+      if (!useGemini) {
+        if (engineMode === 'gemini' && !apiKey.trim() && !isInstantReflexCommand(cleaned)) {
+          setLouError('No Gemini API key yet — running O(1) Local parser (open ⚙ Settings to add a free key).');
+        }
+
+        const cmds = parseVoiceUtterance(cleaned, {
+          playheadBar: curBar,
+          loopStartBar: curState.loopStartBar,
+          loopEndBar: curState.loopEndBar,
+        });
+        if (cmds.length === 0) return;
+
+        const result = executeCommandBatch(
+          curState,
+          cmds,
+          scheduleRef.current!,
+          isPlayingRef.current ? curBar : undefined
+        );
+
+        if (result.effects.undo || result.effects.redo) {
+          applySideEffects(result.effects, curState);
+          return;
+        }
+        if (result.nextState !== curState) {
+          commitStateWithHistory(result.nextState);
+        }
+        if (result.logs.length > 0) {
+          setLogs((prev) => [...result.logs.slice().reverse(), ...prev].slice(0, 60));
+        }
+        applySideEffects(result.effects, result.nextState);
+
+        const summary =
+          result.logs.map((l) => l.detail).join(' · ') ||
+          `Executed ${cmds.length} command(s).`;
+        setConvo((prev) => [
+          ...prev.slice(-24),
+          {
+            id: `u_${Date.now().toString(36)}`,
+            role: 'user',
+            timestamp: timeNow(),
+            text: cleaned,
+            engine: 'local',
+          },
+          {
+            id: `l_${Date.now().toString(36)}_o1`,
+            role: 'lou',
+            timestamp: timeNow(),
+            text: summary,
+            chips: cmds.map((c) => c.chip),
+            engine: 'local',
+            latencyMs: result.logs.reduce((acc, l) => acc + l.solveMs, 0),
+          },
+        ]);
+        return;
+      }
+
+      // Conversational Gemini Mode (Phase 2A)
+      const userMsg: ConvoMessage = {
+        id: `u_${Date.now().toString(36)}`,
+        role: 'user',
+        timestamp: timeNow(),
+        text: cleaned,
+        engine: 'gemini',
+      };
+      setConvo((prev) => [...prev.slice(-24), userMsg]);
+      setIsThinking(true);
+
+      try {
+        const snapshot = buildArrangementSnapshot(
+          curState,
+          playheadRef.current,
+          isPlayingRef.current
+        );
+        const resp = await askBigLouGemini({
+          apiKey,
+          model: geminiModel,
+          persona,
+          userText: cleaned,
+          snapshot,
+          history: convo,
+        });
+
+        let finalState = stateRef.current;
+        if (resp.commands.length > 0) {
+          const latestBar = Math.floor(playheadRef.current / STEPS_PER_BAR) + 1;
+          const result = executeCommandBatch(
+            finalState,
+            resp.commands,
+            scheduleRef.current!,
+            isPlayingRef.current ? latestBar : undefined
+          );
+          if (result.effects.undo || result.effects.redo) {
+            applySideEffects(result.effects, finalState);
+          } else {
+            if (result.nextState !== finalState) {
+              commitStateWithHistory(result.nextState);
+              finalState = result.nextState;
+            }
+            if (result.logs.length > 0) {
+              setLogs((prev) => [...result.logs.slice().reverse(), ...prev].slice(0, 60));
+            }
+            applySideEffects(result.effects, finalState);
+          }
+        }
+
+        const louMsg: ConvoMessage = {
+          id: `l_${Date.now().toString(36)}`,
+          role: 'lou',
+          timestamp: timeNow(),
+          text: resp.reply,
+          chips: resp.commands.map((c) => c.chip),
+          engine: 'gemini',
+          latencyMs: resp.latencyMs,
+        };
+        setConvo((prev) => [...prev.slice(-24), louMsg]);
+
+        // Speak aloud at Big Lou's dedicated LOU VOX mixer volume (ZERO music ducking!)
+        louVoiceRef.current!.speak(
+          resp.reply,
+          finalState.louVoxVolume,
+          finalState.louVoxMuted
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gemini request failed.';
+        setLouError(msg);
+        setConvo((prev) => [
+          ...prev.slice(-24),
+          {
+            id: `err_${Date.now().toString(36)}`,
+            role: 'lou',
+            timestamp: timeNow(),
+            text: `Couldn't reach Gemini: ${msg}`,
+            engine: 'gemini',
+          },
+        ]);
+      } finally {
+        setIsThinking(false);
+      }
+    },
+    [engineMode, apiKey, geminiModel, persona, convo, commitStateWithHistory, applySideEffects]
+  );
+
+  // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -243,12 +494,13 @@ export const App: React.FC = () => {
 
   const handleMicClick = () => {
     void audioRef.current!.ensureContext();
+    louVoiceRef.current!.stop();
     setSpeechNote(null);
     speechRef.current!.start(
       (interim) => setTranscript(interim),
       (finalText) => {
         setTranscript(finalText);
-        if (autoFire) executeUtterance(finalText);
+        if (autoFire) void executeUtterance(finalText);
       },
       (listening, err) => {
         setIsListening(listening);
@@ -257,7 +509,6 @@ export const App: React.FC = () => {
     );
   };
 
-  // Mixer & Transport Direct Controls (commit cleanly without spamming undo stack on continuous drag)
   const patchStateLive = useCallback((updater: (prev: ArrangementState) => ArrangementState) => {
     setState((prev) => {
       const next = updater(prev);
@@ -319,7 +570,7 @@ export const App: React.FC = () => {
     });
   };
 
-  // Horizontal Splitter Drag (Timeline vs Bottom Dock height)
+  // Horizontal Splitter Drag
   const [draggingH, setDraggingH] = useState(false);
   const startHDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -330,7 +581,7 @@ export const App: React.FC = () => {
 
     const onMove = (ev: PointerEvent) => {
       const delta = startY - ev.clientY;
-      const next = Math.max(175, Math.min(wsHeight - 160, startH + delta));
+      const next = Math.max(175, Math.min(wsHeight - 150, startH + delta));
       setDockHeightPx(Math.round(next));
     };
     const onUp = () => {
@@ -342,13 +593,12 @@ export const App: React.FC = () => {
     window.addEventListener('pointerup', onUp);
   };
 
-  // Vertical Splitter Drag (Piano Roll vs Mixer width)
+  // Vertical Splitter Drag
   const [draggingV, setDraggingV] = useState(false);
   const startVDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     setDraggingV(true);
-    const dockEl = dockRef.current;
-    const dockRect = dockEl?.getBoundingClientRect();
+    const dockRect = dockRef.current?.getBoundingClientRect();
 
     const onMove = (ev: PointerEvent) => {
       if (!dockRect) return;
@@ -369,8 +619,13 @@ export const App: React.FC = () => {
     [state.clips, state.selectedClipId]
   );
 
-  const displayBar = Math.floor(playheadStep / STEPS_PER_BAR) + 1;
-  const displayBeat = Math.floor((playheadStep % STEPS_PER_BAR) / 4) + 1;
+  const latestLouReply = useMemo(() => {
+    for (let i = convo.length - 1; i >= 0; i--) {
+      if (convo[i].role === 'lou') return convo[i];
+    }
+    return null;
+  }, [convo]);
+
   const speechReady = isSpeechSupported();
 
   return (
@@ -387,9 +642,9 @@ export const App: React.FC = () => {
           <div className="brand-title-wrap">
             <h1 className="brand-title">
               BIG LOU // HARMONIC ENGINE
-              <span className="version-tag">v0.1</span>
+              <span className="version-tag">v0.2</span>
             </h1>
-            <span className="brand-sub">VOICE MIDI DAW · HARDWARE ASH</span>
+            <span className="brand-sub">VOICE MIDI DAW · CONVO + O(1)</span>
           </div>
         </div>
 
@@ -492,15 +747,23 @@ export const App: React.FC = () => {
           <span className={`status-pill${speechReady ? ' ok' : ''}`}>
             {speechReady ? 'SPEECH: READY' : 'TEXT MODE'}
           </span>
-          <span className="status-pill amber">O(1) LUT: ACTIVE</span>
-          <span className={`status-pill${selectedMidiOutput ? ' ok' : ''}`}>
-            {selectedMidiOutput ? 'MIDI OUT: ON' : 'WEB AUDIO'}
+          <span
+            className={`status-pill${engineMode === 'gemini' && apiKey.trim() ? ' ok' : ' amber'}`}
+            style={{ cursor: 'pointer' }}
+            onClick={() => setShowSettings(true)}
+            title="Click to configure Gemini API key"
+          >
+            {engineMode === 'gemini'
+              ? apiKey.trim()
+                ? '✦ GEMINI: ONLINE'
+                : '✦ GEMINI: ADD KEY'
+              : '⚡ O(1) LOCAL'}
           </span>
           <button
             type="button"
             className="icon-btn"
             onClick={() => setShowGuide(true)}
-            title="Voice Comms Cheat Sheet"
+            title="Voice & Convo Guide"
             aria-label="Voice Command Guide"
           >
             ?
@@ -509,7 +772,7 @@ export const App: React.FC = () => {
             type="button"
             className="icon-btn"
             onClick={() => setShowSettings(true)}
-            title="Studio Settings"
+            title="Studio Settings & Gemini Key"
             aria-label="Studio Settings"
           >
             ⚙
@@ -517,7 +780,7 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Voice Command Deck */}
+      {/* Voice & Conversational Command Deck */}
       <section className="voice-deck" aria-label="Voice Command Deck">
         <div className={`ptt-zone${isListening ? ' listening' : ''}`}>
           <div className="ptt-row">
@@ -559,38 +822,69 @@ export const App: React.FC = () => {
             className="transcript-well"
             onSubmit={(e) => {
               e.preventDefault();
-              executeUtterance(transcript);
+              void executeUtterance(transcript);
             }}
           >
-            <span className="transcript-prefix">CMD &gt;</span>
+            <span className="transcript-prefix">
+              {engineMode === 'gemini' ? 'LOU ✦' : 'CMD >'}
+            </span>
             <input
               type="text"
               id="input-command"
               className="transcript-input"
               value={transcript}
               onChange={(e) => setTranscript(e.target.value)}
-              placeholder='Try: "Put a sparse 4-bar bass on bar 1, then put a tense chromatic melody on bar 5"'
+              placeholder={
+                engineMode === 'gemini'
+                  ? 'Talk naturally to Big Lou… e.g. "Bar 5 feels flat—add anxious chromatic tension against the bass"'
+                  : 'Speak or type… e.g. "Put dark chords on the next 4 bars, then clear hats on the turnaround"'
+              }
             />
-            <button type="submit" id="btn-execute" className="exec-btn">
-              EXECUTE
+            <button
+              type="submit"
+              id="btn-execute"
+              className="exec-btn"
+              disabled={isThinking}
+            >
+              {isThinking ? 'THINKING…' : engineMode === 'gemini' ? 'SEND' : 'EXECUTE'}
             </button>
           </form>
 
           <div className="chips-row">
             <div className="chips-list">
-              {speechNote && (
-                <span className="status-pill amber">{speechNote}</span>
-              )}
-              {parsedPreview.map((cmd, idx) => (
-                <div key={`${cmd.rawClause}_${idx}`} className={`action-chip-group ${cmd.chip.colorToken}`}>
-                  <span className="chip-seg chip-verb">
-                    {cmd.chip.verbLabel}
-                    {cmd.chip.targetLabel ? ` ${cmd.chip.targetLabel}` : ''}
-                  </span>
-                  {cmd.chip.rangeLabel && <span className="chip-seg">{cmd.chip.rangeLabel}</span>}
-                  {cmd.chip.modLabel && <span className="chip-seg">{cmd.chip.modLabel}</span>}
-                </div>
-              ))}
+              <div className="mode-switch" role="group" aria-label="Engine Mode">
+                <button
+                  type="button"
+                  className={`mode-pill${engineMode === 'local' ? ' active-local' : ''}`}
+                  onClick={() => setEngineMode('local')}
+                >
+                  ⚡ O(1) LOCAL
+                </button>
+                <button
+                  type="button"
+                  className={`mode-pill${engineMode === 'gemini' ? ' active-gemini' : ''}`}
+                  onClick={() => {
+                    setEngineMode('gemini');
+                    if (!apiKey.trim()) setShowSettings(true);
+                  }}
+                >
+                  ✦ GEMINI CONVO
+                </button>
+              </div>
+
+              {speechNote && <span className="status-pill amber">{speechNote}</span>}
+
+              {engineMode === 'local' &&
+                parsedPreview.map((cmd, idx) => (
+                  <div key={`${cmd.rawClause}_${idx}`} className={`action-chip-group ${cmd.chip.colorToken}`}>
+                    <span className="chip-seg chip-verb">
+                      {cmd.chip.verbLabel}
+                      {cmd.chip.targetLabel ? ` ${cmd.chip.targetLabel}` : ''}
+                    </span>
+                    {cmd.chip.rangeLabel && <span className="chip-seg">{cmd.chip.rangeLabel}</span>}
+                    {cmd.chip.modLabel && <span className="chip-seg">{cmd.chip.modLabel}</span>}
+                  </div>
+                ))}
             </div>
 
             <div className="chip-controls">
@@ -614,9 +908,55 @@ export const App: React.FC = () => {
                 type="button"
                 className={`mini-pill-btn${autoFire ? ' active' : ''}`}
                 onClick={() => setAutoFire((v) => !v)}
-                title="Auto-Fire executes spoken commands immediately; turn off for Confirm Mode"
+                title="Auto-Fire sends spoken input immediately"
               >
                 {autoFire ? '⚡ AUTO-FIRE' : '✓ CONFIRM'}
+              </button>
+            </div>
+          </div>
+
+          {/* 1-Line Live Big Lou Reply Bar (visible even while MIXER tab is open) */}
+          <div className="lou-reply-strip">
+            <div className="lou-reply-left">
+              <span
+                className={`lou-badge${isThinking ? ' thinking' : louSpeaking ? ' speaking' : ''}`}
+              >
+                {isThinking ? 'LOU ✦ THINKING' : louSpeaking ? 'LOU 🔊 SPEAKING' : 'BIG LOU'}
+              </span>
+              <span className={`lou-reply-text${louError ? ' err' : ''}`}>
+                {louError ?? latestLouReply?.text ?? 'Ready on the board.'}
+              </span>
+            </div>
+
+            <div className="chip-controls">
+              {!apiKey.trim() && (
+                <button
+                  type="button"
+                  className="mini-pill-btn active"
+                  onClick={() => setShowSettings(true)}
+                >
+                  + ADD GEMINI KEY
+                </button>
+              )}
+              <button
+                type="button"
+                className="mini-pill-btn"
+                onClick={() => setRightTab('convo')}
+                title="Open full Convo history"
+              >
+                CONVO ({convo.length})
+              </button>
+              <button
+                type="button"
+                className={`mini-pill-btn${state.louVoxMuted ? '' : ' active'}`}
+                onClick={() => {
+                  const nextMuted = !state.louVoxMuted;
+                  if (nextMuted) louVoiceRef.current!.stop();
+                  patchStateLive((prev) => ({ ...prev, louVoxMuted: nextMuted }));
+                }}
+                title="Toggle Big Lou spoken voice (independent of music — zero auto-ducking)"
+              >
+                {state.louVoxMuted ? '🔇 VOX OFF' : '🔊 VOX ON'}
               </button>
             </div>
           </div>
@@ -646,7 +986,7 @@ export const App: React.FC = () => {
           <div className="h-splitter-grip" />
         </div>
 
-        {/* Bottom Dock: Piano Roll + Vertical Splitter + Tabbed Mixer/Log */}
+        {/* Bottom Dock: Piano Roll + Vertical Splitter + Tabbed Convo/Mixer/Log */}
         <div
           className="bottom-dock"
           ref={dockRef}
@@ -683,14 +1023,20 @@ export const App: React.FC = () => {
             style={{
               width: mixerExpanded ? '100%' : `calc(${(1 - leftRatio) * 100}% - 6px)`,
             }}
-            aria-label="Studio Mixer and Command Log"
+            aria-label="Studio Mixer, Convo, and Command Log"
           >
             <MixerPanel
               state={state}
               activeTab={rightTab}
               expanded={mixerExpanded}
               meters={meters}
+              louMeter={louMeter}
               logs={logs}
+              convo={convo}
+              isThinking={isThinking}
+              persona={persona}
+              onChangePersona={setPersona}
+              onClearConvo={() => setConvo([])}
               onChangeTab={setRightTab}
               onToggleExpand={() => setMixerExpanded((v) => !v)}
               onExportMidi={() => downloadMidiFile(state)}
@@ -704,6 +1050,14 @@ export const App: React.FC = () => {
               onToggleMasterMute={() =>
                 patchStateLive((prev) => ({ ...prev, masterMuted: !prev.masterMuted }))
               }
+              onLouVoxVolume={(vol) =>
+                patchStateLive((prev) => ({ ...prev, louVoxVolume: vol }))
+              }
+              onToggleLouVoxMute={() => {
+                const nextMuted = !state.louVoxMuted;
+                if (nextMuted) louVoiceRef.current!.stop();
+                patchStateLive((prev) => ({ ...prev, louVoxMuted: nextMuted }));
+              }}
             />
           </section>
         </div>
@@ -714,16 +1068,25 @@ export const App: React.FC = () => {
         onClose={() => setShowGuide(false)}
         onPickPrompt={(prompt) => {
           setTranscript(prompt);
-          executeUtterance(prompt);
+          void executeUtterance(prompt);
         }}
       />
 
       <SettingsModal
         open={showSettings}
         theme={theme}
+        apiKey={apiKey}
+        geminiModel={geminiModel}
+        persona={persona}
         midiOutputs={midiOutputs}
         selectedMidiOutput={selectedMidiOutput}
         onChangeTheme={setTheme}
+        onChangeApiKey={(k) => {
+          setApiKey(k);
+          if (k.trim()) setEngineMode('gemini');
+        }}
+        onChangeModel={setGeminiModel}
+        onChangePersona={setPersona}
         onSelectMidiOutput={(name) => {
           setSelectedMidiOutput(name);
           midiBusRef.current!.selectOutput(name);

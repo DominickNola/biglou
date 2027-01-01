@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { mapGeminiActionsToCommands } from '../src/ai/geminiConvo';
+import { buildArrangementSnapshot } from '../src/engine/arrangementSnapshot';
 import { createStarterArrangement, executeCommandBatch } from '../src/engine/dawStore';
 import {
   FRICTION_MASK_LUT,
@@ -14,13 +16,14 @@ import {
   DensityCode,
   DrumLane,
   FeelCode,
+  RuleTagCode,
   ScaleMode,
   TrackId,
   VerbCode,
 } from '../src/engine/types';
-import { parseVoiceUtterance } from '../src/engine/voiceComms';
+import { isInstantReflexCommand, parseVoiceUtterance } from '../src/engine/voiceComms';
 
-describe('BigLou Voice Comms Parser (Collision-Free Spec)', () => {
+describe('BigLou Voice Comms Parser (Collision-Free & Horizon Spec)', () => {
   it('parses multi-clause studio arrangement accurately', () => {
     const cmds = parseVoiceUtterance(
       'Put a sparse 4-bar bass on bar 1, then put a tense chromatic melody on bar 5, and put running 16th hats on bars 1 to 8'
@@ -75,9 +78,29 @@ describe('BigLou Voice Comms Parser (Collision-Free Spec)', () => {
     expect(cmds[0].startBar).toBe(2);
     expect(cmds[0].endBar).toBe(5);
   });
+
+  it('resolves relative playhead horizon conducting cues ("next 4 bars", "turnaround")', () => {
+    const cmds = parseVoiceUtterance(
+      'Put dark chords on the next 4 bars, then erase hats on the turnaround',
+      { playheadBar: 2, loopStartBar: 1, loopEndBar: 8 }
+    );
+    expect(cmds).toHaveLength(2);
+    expect(cmds[0].startBar).toBe(5);
+    expect(cmds[0].endBar).toBe(8);
+    expect(cmds[1].verb).toBe(VerbCode.ERASE);
+    expect(cmds[1].startBar).toBe(8);
+    expect(cmds[1].endBar).toBe(8);
+  });
+
+  it('detects Hybrid Fast-Path reflex commands cleanly', () => {
+    expect(isInstantReflexCommand('stop')).toBe(true);
+    expect(isInstantReflexCommand('undo')).toBe(true);
+    expect(isInstantReflexCommand('mute drums')).toBe(true);
+    expect(isInstantReflexCommand('bar 5 feels flat, add sinister tension')).toBe(false);
+  });
 });
 
-describe('BigLou O(1) Harmonic LUT & DoubleBufferSchedule', () => {
+describe('BigLou O(1) Harmonic LUT, DoubleBuffer & Conversational Gemini Tools', () => {
   it('verifies C Harmonic Minor 12-bit scale mask & chromatic m2 friction mask', () => {
     const mask = getScaleMask(0, ScaleMode.HARMONIC_MINOR);
     expect(pcInMask(0, mask)).toBe(true);  // C
@@ -93,9 +116,7 @@ describe('BigLou O(1) Harmonic LUT & DoubleBufferSchedule', () => {
   });
 
   it('detects minor-key melodic augmented 2nd (R9: b6 <-> #7)', () => {
-    // In C minor: Ab4 (68) -> B4 (71)
     expect(isMelodicAugSecond(68, 71, 0)).toBe(true);
-    // Normal minor 3rd C5 (72) -> Eb5 (75) is allowed
     expect(isMelodicAugSecond(72, 75, 0)).toBe(false);
   });
 
@@ -116,22 +137,69 @@ describe('BigLou O(1) Harmonic LUT & DoubleBufferSchedule', () => {
     const starter = createStarterArrangement(schedule);
     const active = schedule.getActiveSlot();
 
-    // Cross-track O(1) context grids populated
     expect(active.chordMaskGrid[0]).toBeGreaterThan(0);
     expect(active.bassPitchGrid[0]).toBeGreaterThan(0);
     expect(active.stepGrid[TrackId.MELODY][64]?.length ?? 0).toBeGreaterThan(0);
 
-    // Chained execution updates schedule version monotonically
-    const cmds = parseVoiceUtterance('Tempo 130, then mute drums, then show log');
+    const cmds = parseVoiceUtterance('Tempo 130, then mute drums, then show convo');
     const res = executeCommandBatch(starter, cmds, schedule);
     expect(res.nextState.bpm).toBe(130);
     expect(res.nextState.mixer[TrackId.DRUMS].muted).toBe(true);
-    expect(res.effects.viewTarget).toBe('log');
+    expect(res.effects.viewTarget).toBe('convo');
     expect(DoubleBufferSchedule.isTrackAudible(schedule.getActiveSlot(), TrackId.DRUMS)).toBe(false);
 
-    // Valid SMF binary header "MThd"
     const smf = buildStandardMidiFile(res.nextState);
     expect(String.fromCharCode(smf[0], smf[1], smf[2], smf[3])).toBe('MThd');
     expect(smf.length).toBeGreaterThan(200);
+  });
+
+  it('builds compact live ArrangementSnapshot with chords and playhead horizon', () => {
+    const schedule = new DoubleBufferSchedule();
+    const starter = createStarterArrangement(schedule);
+    const snap = buildArrangementSnapshot(starter, 16, true); // Bar 2.1
+
+    expect(snap.transport.playheadBar).toBe(2);
+    expect(snap.transport.nextPhraseBars).toEqual([5, 8]);
+    expect(snap.transport.turnaroundBar).toBe(8);
+    expect(snap.tracks[TrackId.CHORDS].clips[0].chords?.length).toBe(8);
+  });
+
+  it('maps Gemini actions including WRITE_CUSTOM_NOTES with O(1) m2 friction tagging & surgical bar erase', () => {
+    const schedule = new DoubleBufferSchedule();
+    const starter = createStarterArrangement(schedule);
+
+    const cmds = mapGeminiActionsToCommands([
+      {
+        type: 'WRITE_CUSTOM_NOTES',
+        track: 'MELODY',
+        clipName: 'PICKUP_TENSION',
+        notes: [
+          // Bar 1 step 0 has C bass -> Db5 (73) must tag as M2_FRICTION!
+          { bar: 1, stepInBar: 0, midi: 73, durSteps: 2, velocity: 100 },
+          { bar: 1, stepInBar: 2, midi: 72, durSteps: 2, velocity: 92 },
+        ],
+      },
+      {
+        type: 'ERASE_BARS',
+        track: 'DRUMS',
+        startBar: 8,
+        endBar: 8,
+      },
+    ]);
+
+    expect(cmds).toHaveLength(2);
+    const res = executeCommandBatch(starter, cmds, schedule, 5);
+
+    const customClip = res.nextState.clips.find((c) => c.name.includes('PICKUP_TENSION'));
+    expect(customClip).toBeDefined();
+    expect(customClip!.notes[0].ruleTag).toBe(RuleTagCode.M2_FRICTION);
+    // Written on bar 1 while playhead is at bar 5 -> marked INCOMING!
+    expect(res.nextState.incomingClipIds).toContain(customClip!.id);
+
+    // Surgical bar-8 erase trimmed 8-bar hats cleanly to bars 1-7!
+    const hatsClip = res.nextState.clips.find((c) => c.trackId === TrackId.DRUMS);
+    expect(hatsClip).toBeDefined();
+    expect(hatsClip!.startBar).toBe(1);
+    expect(hatsClip!.endBar).toBe(7);
   });
 });

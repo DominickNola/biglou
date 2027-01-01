@@ -1,18 +1,27 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   ArrangementState,
+  ConvoMessage,
   LogEntry,
+  LouPersona,
+  RightDockTab,
   TRACK_META,
   TrackId,
 } from '../engine/types';
 
 interface MixerPanelProps {
   readonly state: ArrangementState;
-  readonly activeTab: 'mixer' | 'log';
+  readonly activeTab: RightDockTab;
   readonly expanded: boolean;
   readonly meters: readonly [number, number, number, number, number];
+  readonly louMeter: number;
   readonly logs: readonly LogEntry[];
-  readonly onChangeTab: (tab: 'mixer' | 'log') => void;
+  readonly convo: readonly ConvoMessage[];
+  readonly isThinking: boolean;
+  readonly persona: LouPersona;
+  readonly onChangePersona: (p: LouPersona) => void;
+  readonly onClearConvo: () => void;
+  readonly onChangeTab: (tab: RightDockTab) => void;
   readonly onToggleExpand: () => void;
   readonly onExportMidi: () => void;
   readonly onTrackVolume: (trackId: TrackId, volume: number) => void;
@@ -21,6 +30,8 @@ interface MixerPanelProps {
   readonly onToggleSolo: (trackId: TrackId) => void;
   readonly onMasterVolume: (volume: number) => void;
   readonly onToggleMasterMute: () => void;
+  readonly onLouVoxVolume: (volume: number) => void;
+  readonly onToggleLouVoxMute: () => void;
 }
 
 const STRIP_COLORS: Record<TrackId, string> = {
@@ -46,7 +57,7 @@ function PanKnob({
   readonly onChange: (v: number) => void;
 }) {
   const dragStartRef = useRef<{ y: number; val: number } | null>(null);
-  const angle = value * 135; // -135deg .. +135deg
+  const angle = value * 135;
 
   return (
     <div
@@ -67,7 +78,7 @@ function PanKnob({
         dragStartRef.current = null;
       }}
     >
-      <svg width="28" height="28" viewBox="0 0 28 28">
+      <svg width="26" height="26" viewBox="0 0 28 28">
         <circle cx="14" cy="14" r="11" fill="#23272f" stroke="#5b616e" strokeWidth="1.5" />
         <g transform={`rotate(${angle} 14 14)`}>
           <line x1="14" y1="5" x2="14" y2="11" stroke={accent} strokeWidth="2.4" strokeLinecap="round" />
@@ -83,9 +94,11 @@ function PanKnob({
 function VerticalFader({
   value,
   onChange,
+  label,
 }: {
   readonly value: number;
   readonly onChange: (v: number) => void;
+  readonly label?: string;
 }) {
   const trackRef = useRef<HTMLDivElement | null>(null);
 
@@ -110,6 +123,7 @@ function VerticalFader({
         updateFromPointer(e.clientY);
       }}
       role="slider"
+      aria-label={label ?? 'Volume fader'}
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.round(value * 100)}
@@ -143,7 +157,13 @@ export const MixerPanel: React.FC<MixerPanelProps> = ({
   activeTab,
   expanded,
   meters,
+  louMeter,
   logs,
+  convo,
+  isThinking,
+  persona,
+  onChangePersona,
+  onClearConvo,
   onChangeTab,
   onToggleExpand,
   onExportMidi,
@@ -153,7 +173,17 @@ export const MixerPanel: React.FC<MixerPanelProps> = ({
   onToggleSolo,
   onMasterVolume,
   onToggleMasterMute,
+  onLouVoxVolume,
+  onToggleLouVoxMute,
 }) => {
+  const convoEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (activeTab === 'convo') {
+      convoEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [convo.length, isThinking, activeTab]);
+
   return (
     <>
       <div className="dock-header">
@@ -161,11 +191,11 @@ export const MixerPanel: React.FC<MixerPanelProps> = ({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === 'log'}
-            className={`tab-btn${activeTab === 'log' ? ' active' : ''}`}
-            onClick={() => onChangeTab('log')}
+            aria-selected={activeTab === 'convo'}
+            className={`tab-btn${activeTab === 'convo' ? ' active' : ''}`}
+            onClick={() => onChangeTab('convo')}
           >
-            LOG
+            ✦ CONVO
           </button>
           <button
             type="button"
@@ -176,24 +206,55 @@ export const MixerPanel: React.FC<MixerPanelProps> = ({
           >
             MIXER
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'log'}
+            className={`tab-btn${activeTab === 'log' ? ' active' : ''}`}
+            onClick={() => onChangeTab('log')}
+          >
+            LOG
+          </button>
         </div>
 
         <div className="dock-header-actions">
+          {activeTab === 'convo' && (
+            <>
+              <button
+                type="button"
+                className="mini-pill-btn"
+                onClick={() =>
+                  onChangePersona(persona === 'co-producer' ? 'technical' : 'co-producer')
+                }
+                title="Toggle Big Lou's reply style"
+              >
+                {persona === 'co-producer' ? 'CO-PRODUCER' : 'TECHNICAL'}
+              </button>
+              <button
+                type="button"
+                className="mini-pill-btn"
+                onClick={onClearConvo}
+                title="Clear conversation memory"
+              >
+                CLR
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="mini-pill-btn"
             onClick={onToggleExpand}
-            title={expanded ? 'Restore split view' : 'Expand Mixer full width'}
+            title={expanded ? 'Restore split view' : 'Expand full width'}
           >
             {expanded ? '⤡ SPLIT' : '⤢ EXPAND'}
           </button>
           <button type="button" className="export-btn" onClick={onExportMidi}>
-            ↓ EXPORT MIDI
+            ↓ MIDI
           </button>
         </div>
       </div>
 
-      {activeTab === 'mixer' ? (
+      {activeTab === 'mixer' && (
         <div className="mixer-rack">
           {TRACK_META.map((meta) => {
             const ch = state.mixer[meta.id];
@@ -229,7 +290,11 @@ export const MixerPanel: React.FC<MixerPanelProps> = ({
                 </div>
 
                 <div className="fader-meter-zone">
-                  <VerticalFader value={ch.volume} onChange={(v) => onTrackVolume(meta.id, v)} />
+                  <VerticalFader
+                    value={ch.volume}
+                    onChange={(v) => onTrackVolume(meta.id, v)}
+                    label={`${meta.name} volume`}
+                  />
                   <LedMeter level={meters[meta.id]} />
                 </div>
 
@@ -239,39 +304,124 @@ export const MixerPanel: React.FC<MixerPanelProps> = ({
             );
           })}
 
-          {/* Separated MASTER Channel Strip */}
+          {/* Separated MASTER Music Bus Strip */}
           <div className="channel-strip master-strip">
             <div className="strip-banner" style={{ background: 'var(--accent-master)' }}>
               MASTER
             </div>
 
             <div className="strip-top-controls">
-              <span className="pan-label" style={{ fontWeight: 700 }}>BUS</span>
+              <span className="pan-label" style={{ fontWeight: 700 }}>MUSIC</span>
               <button
                 type="button"
                 className={`strip-ms-btn${state.masterMuted ? ' muted' : ''}`}
                 onClick={onToggleMasterMute}
-                title="Mute Master Output"
+                title="Mute Master Music Bus"
               >
                 M
               </button>
             </div>
 
             <div className="fader-meter-zone">
-              <VerticalFader value={state.masterVolume} onChange={onMasterVolume} />
+              <VerticalFader
+                value={state.masterVolume}
+                onChange={onMasterVolume}
+                label="Master music volume"
+              />
               <LedMeter level={meters[4]} />
             </div>
 
             <div className="strip-db">{volumeToDbLabel(state.masterVolume)}</div>
             <div className="strip-ch">OUT</div>
           </div>
+
+          {/* Dedicated Independent LOU VOX Strip (Zero Auto-Ducking) */}
+          <div className="channel-strip lou-vox-strip">
+            <div className="strip-banner" style={{ background: '#364152' }}>
+              LOU VOX
+            </div>
+
+            <div className="strip-top-controls">
+              <span className="pan-label" style={{ fontWeight: 700 }}>TALK</span>
+              <button
+                type="button"
+                className={`strip-ms-btn${state.louVoxMuted ? ' muted' : ''}`}
+                onClick={onToggleLouVoxMute}
+                title="Mute Big Lou's spoken voice (Text-only replies)"
+              >
+                M
+              </button>
+            </div>
+
+            <div className="fader-meter-zone">
+              <VerticalFader
+                value={state.louVoxVolume}
+                onChange={onLouVoxVolume}
+                label="Big Lou voice volume"
+              />
+              <LedMeter level={state.louVoxMuted ? 0 : louMeter} />
+            </div>
+
+            <div className="strip-db">
+              {state.louVoxMuted ? 'TEXT' : `${Math.round(state.louVoxVolume * 100)}%`}
+            </div>
+            <div className="strip-ch">VOX</div>
+          </div>
         </div>
-      ) : (
+      )}
+
+      {activeTab === 'convo' && (
+        <div className="convo-feed">
+          {convo.length === 0 ? (
+            <div className="convo-empty">
+              Talk naturally to <strong>Big Lou</strong> — e.g.{' '}
+              <em>
+                “Bar 5 feels flat, give it anxious chromatic tension against the bass and clear the hats on the turnaround.”
+              </em>
+            </div>
+          ) : (
+            convo.map((msg) => (
+              <div key={msg.id} className={`convo-bubble ${msg.role}`}>
+                <div className="convo-meta">
+                  <span className="convo-who">
+                    {msg.role === 'lou' ? 'BIG LOU' : 'YOU'}
+                  </span>
+                  <span className="convo-tag">
+                    {msg.engine === 'gemini' ? '✦ GEMINI' : '⚡ O(1)'}
+                    {msg.latencyMs !== undefined ? ` · ${msg.latencyMs}ms` : ''}
+                  </span>
+                </div>
+                <div className="convo-text">{msg.text}</div>
+                {msg.chips && msg.chips.length > 0 && (
+                  <div className="convo-chips">
+                    {msg.chips.map((c, idx) => (
+                      <span key={idx} className={`convo-mini-chip ${c.colorToken}`}>
+                        {c.verbLabel} {c.targetLabel} {c.rangeLabel ?? ''}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+          {isThinking && (
+            <div className="convo-bubble lou thinking">
+              <div className="convo-meta">
+                <span className="convo-who">BIG LOU</span>
+                <span className="convo-tag">✦ LISTENING &amp; ARRANGING…</span>
+              </div>
+            </div>
+          )}
+          <div ref={convoEndRef} />
+        </div>
+      )}
+
+      {activeTab === 'log' && (
         <div className="log-feed">
           {logs.length === 0 ? (
             <div className="log-row">
               <span className="log-time">[READY]</span>
-              <span>Speak or type a command above to mutate the arrangement in O(1).</span>
+              <span>Speak or type above to mutate the arrangement in O(1).</span>
             </div>
           ) : (
             logs.map((entry) => (
