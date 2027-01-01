@@ -31,10 +31,30 @@ export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 
 export const GEMINI_MODEL_OPTIONS: readonly { readonly id: string; readonly label: string }[] =
   Object.freeze([
-    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Recommended — Fast & Smart)' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Auto-Fallback Enabled)' },
     { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Stable)' },
-    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Legacy Fallback)' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Reliable)' },
+    { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Ultra-Fast)' },
   ]);
+
+const FALLBACK_MODEL_CHAIN: readonly string[] = Object.freeze([
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+]);
+
+function buildModelTryList(primary: string): string[] {
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const m of [primary, ...FALLBACK_MODEL_CHAIN]) {
+    if (m && !seen.has(m)) {
+      seen.add(m);
+      list.push(m);
+    }
+  }
+  return list;
+}
 
 export interface GeminiRawAction {
   readonly type: string;
@@ -548,74 +568,108 @@ export async function askBigLouGemini(params: {
     throw new Error('Add a free Google AI Studio API key in Settings (⚙) to use Gemini Convo Mode.');
   }
 
-  // Keep last 8 messages for crisp multi-turn memory
-  const recent = params.history.slice(-8).map((m) => ({
-    role: m.role === 'user' ? 'user' : 'model',
-    parts: [{ text: m.text }],
-  }));
+  // Keep last 8 real messages (skip past network error bubbles so history stays clean)
+  const recent = params.history
+    .filter((m) => !m.id.startsWith('err_') && !m.text.startsWith("Couldn't reach Gemini"))
+    .slice(-8)
+    .map((m) => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      parts: [{ text: m.text }],
+    }));
 
   const currentUserPayload = [
     `LIVE ARRANGEMENT SNAPSHOT:\n${JSON.stringify(params.snapshot)}`,
     `USER SAYS: "${params.userText}"`,
   ].join('\n\n');
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(key)}`;
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: buildSystemInstruction(params.persona) }],
-      },
-      contents: [
-        ...recent,
-        { role: 'user', parts: [{ text: currentUserPayload }] },
-      ],
-      generationConfig: {
-        temperature: params.persona === 'co-producer' ? 0.55 : 0.25,
-        responseMimeType: 'application/json',
-        responseSchema: RESPONSE_SCHEMA,
-      },
-    }),
+  const requestBody = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: buildSystemInstruction(params.persona) }],
+    },
+    contents: [
+      ...recent,
+      { role: 'user', parts: [{ text: currentUserPayload }] },
+    ],
+    generationConfig: {
+      temperature: params.persona === 'co-producer' ? 0.55 : 0.25,
+      responseMimeType: 'application/json',
+      responseSchema: RESPONSE_SCHEMA,
+    },
   });
 
-  if (!res.ok) {
-    let errMsg = `Gemini API error (${res.status})`;
+  const modelsToTry = buildModelTryList(params.model);
+  let lastError = 'Gemini API unavailable.';
+
+  for (const modelId of modelsToTry) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(key)}`;
+    const controller = new AbortController();
+    const timer = typeof window !== 'undefined' ? window.setTimeout(() => controller.abort(), 18000) : null;
+
     try {
-      const errJson = (await res.json()) as { error?: { message?: string } };
-      if (errJson.error?.message) errMsg = errJson.error.message;
-    } catch {
-      // ignore parse failure
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: requestBody,
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        let errMsg = `Gemini API error (${res.status})`;
+        try {
+          const errJson = (await res.json()) as { error?: { message?: string } };
+          if (errJson.error?.message) errMsg = errJson.error.message;
+        } catch {
+          // ignore parse failure
+        }
+        lastError = errMsg;
+        // Auto-cascade on transient overload (503), rate limit (429), or retired/missing model (404)
+        if (res.status === 503 || res.status === 429 || res.status === 404) {
+          continue;
+        }
+        throw new Error(errMsg);
+      }
+
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      if (!rawText) {
+        lastError = `${modelId} returned an empty response.`;
+        continue;
+      }
+
+      const parsed = JSON.parse(rawText) as {
+        reply?: string;
+        actions?: GeminiRawAction[];
+      };
+
+      const commands = mapGeminiActionsToCommands(Array.isArray(parsed.actions) ? parsed.actions : []);
+      const t1 = typeof performance !== 'undefined' ? performance.now() : 0;
+
+      return {
+        reply: (parsed.reply || 'Done—updated the timeline.').trim(),
+        commands,
+        latencyMs: Math.round(t1 - t0),
+      };
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        lastError = `${modelId} timed out under load.`;
+        continue;
+      }
+      if (err instanceof Error && !/503|429|404|demand|overload/i.test(err.message)) {
+        throw err;
+      }
+      lastError = err instanceof Error ? err.message : lastError;
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
     }
-    throw new Error(errMsg);
   }
 
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-
-  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
-  if (!rawText) {
-    throw new Error('Gemini returned an empty response.');
-  }
-
-  const parsed = JSON.parse(rawText) as {
-    reply?: string;
-    actions?: GeminiRawAction[];
-  };
-
-  const commands = mapGeminiActionsToCommands(Array.isArray(parsed.actions) ? parsed.actions : []);
-  const t1 = typeof performance !== 'undefined' ? performance.now() : 0;
-
-  return {
-    reply: (parsed.reply || 'Done—updated the timeline.').trim(),
-    commands,
-    latencyMs: Math.round(t1 - t0),
-  };
+  throw new Error(lastError);
 }
 
-/** Quick zero-mutation health check for Settings -> Test Connection */
+/** Quick zero-mutation health check for Settings -> Test Connection (with auto-fallback) */
 export async function testGeminiConnection(
   apiKey: string,
   model: string
@@ -623,31 +677,40 @@ export async function testGeminiConnection(
   const key = apiKey.trim();
   if (!key) return { ok: false, message: 'Paste your Google AI Studio API key first.' };
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: 'Reply with two words: Lou ready.' }] }],
-        generationConfig: { maxOutputTokens: 16 },
-      }),
-    });
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const j = (await res.json()) as { error?: { message?: string } };
-        if (j.error?.message) detail = j.error.message;
-      } catch {
-        // ignore
+  const modelsToTry = buildModelTryList(model);
+  let lastDetail = 'Could not reach Gemini.';
+
+  for (const modelId of modelsToTry) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(key)}`;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: 'Reply with two words: Lou ready.' }] }],
+          generationConfig: { maxOutputTokens: 32 },
+        }),
+      });
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const j = (await res.json()) as { error?: { message?: string } };
+          if (j.error?.message) detail = j.error.message;
+        } catch {
+          // ignore
+        }
+        lastDetail = detail;
+        if (res.status === 503 || res.status === 429 || res.status === 404) {
+          continue;
+        }
+        return { ok: false, message: detail };
       }
-      return { ok: false, message: detail };
+      const note = modelId === model ? modelId : `${modelId} (auto-fallback while ${model} is busy)`;
+      return { ok: true, message: `Connected via ${note} — Big Lou is online!` };
+    } catch (err) {
+      lastDetail = err instanceof Error ? err.message : 'Network error connecting to Gemini API.';
     }
-    return { ok: true, message: `Connected to ${model} — Big Lou is online!` };
-  } catch (err) {
-    return {
-      ok: false,
-      message: err instanceof Error ? err.message : 'Network error connecting to Gemini API.',
-    };
   }
+
+  return { ok: false, message: lastDetail };
 }
